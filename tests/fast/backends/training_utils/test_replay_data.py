@@ -21,6 +21,7 @@ from miles.backends.training_utils.replay.data import (
 )
 from miles.utils.output_store.plan import IndexerTopkSegments, RoutedExpertsSegments, Seg, StorePlanError
 from miles.utils.replay_base import BaseReplayManager
+from miles_plugins.models.deepseek_v4.ops.utils import c4_layer_ordinal
 
 
 class _Replay:
@@ -87,6 +88,19 @@ def test_register_replay_list_sequential_rejects_out_of_range_stream_idx():
 
     with pytest.raises(AssertionError, match="out of range"):
         register_replay_list_sequential(replays, [replay_data], blocks=[(0, 4)])
+
+
+def test_dsv4_c4_layers_read_the_slots_sglang_writes_them_to():
+    # DeepSeek-V4-Flash: 43 layers + MTP; SGLang captures one slot per C4 layer, in layer order.
+    ratios = [0, 0] + [4, 128] * 20 + [4, 0]
+    c4_layers = [layer for layer, ratio in enumerate(ratios) if ratio == 4]
+    replay_data = torch.arange(len(c4_layers)).view(1, -1, 1).expand(3, -1, 2)
+    replays = [_Replay(stream_idx=c4_layer_ordinal(ratios, layer)) for layer in c4_layers]
+
+    register_replay_list_sequential(replays, [replay_data], blocks=stream_blocks(replays))
+
+    for layer, replay in zip(c4_layers, replays, strict=True):
+        assert (replay.recorded[0] == c4_layers.index(layer)).all(), f"layer {layer} read another layer's slot"
 
 
 def test_stream_blocks_are_the_runs_of_the_registered_streams():
