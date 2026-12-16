@@ -11,7 +11,7 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoi
 
 from miles.backends.torchtitan_utils import routing_replay
 from miles.utils import replay_base
-from miles.utils.replay_base import BaseReplayManager, Replay, RoutingReplayManager
+from miles.utils.replay_base import BaseReplayManager, IndexerReplayManager, Replay, RoutingReplayManager
 
 
 class _FakeReplay:
@@ -85,6 +85,40 @@ def test_the_padding_fill_traces_without_a_graph_break():
     topk_fn = torch.compile(manager.get_topk_fn(_topk, return_probs=False), backend="eager", fullgraph=True)
 
     torch.testing.assert_close(topk_fn(scores, 2), torch.tensor([[1, 0], [2, 0]], dtype=torch.int32))
+
+
+def test_indexer_replay_drops_the_padding_columns_a_short_stream_does_not_ask_for():
+    # DeepSeek-V4 asks a stream of fewer compressed keys than index_topk for that many picks,
+    # while SGLang always sends index_topk columns: wherever a row's -1 padding sits, its picks stay.
+    scores = torch.arange(2, dtype=torch.float32).repeat(3, 1)
+    replayed = torch.tensor([[1, -1, 0, -1], [-1, 1, -1, -1], [-1, -1, -1, -1]], dtype=torch.int32)
+    manager = IndexerReplayManager()
+    manager.enabled = True
+    manager.stage = "replay_forward"
+    manager.set_current(_FakeReplay(replayed))
+
+    top_indices = manager.get_topk_fn(_topk, return_probs=False)(scores, 2)
+
+    # the all-padding row is filled as before
+    torch.testing.assert_close(top_indices, torch.tensor([[1, 0], [1, -1], [0, 1]], dtype=torch.int32))
+
+
+def test_indexer_replay_refuses_a_topk_that_would_cut_picks():
+    # A trainer whose index_topk is below SGLang's asks for 2 of 8 keys: cutting the row would drop picks 5 and 7.
+    manager = IndexerReplayManager()
+    manager.enabled = True
+    manager.stage = "replay_forward"
+    manager.set_current(_FakeReplay(torch.tensor([[0, 3, 5, 7]], dtype=torch.int32)))
+
+    with pytest.raises(AssertionError, match="replay topk does not match"):
+        manager.get_topk_fn(_topk, return_probs=False)(torch.zeros(1, 8), 2)
+
+
+def test_routing_replay_refuses_rows_wider_than_its_topk():
+    manager = _make_routing_replay_manager(torch.tensor([[0, 1, -1]], dtype=torch.int32))
+
+    with pytest.raises(AssertionError, match="replay topk does not match"):
+        manager.get_topk_fn(_topk, return_probs=False)(torch.zeros(1, 3), 2)
 
 
 @pytest.mark.parametrize("replayed", [[[1, 3, 4]], [[4, 1, 3]]], ids=["sorted ids", "router order"])

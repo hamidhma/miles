@@ -28,6 +28,15 @@ def _worker_device() -> dict:
     return {"initializer": torch.accelerator.set_device_index, "initargs": (torch.accelerator.current_device_index(),)}
 
 
+def drop_padding_columns(top_indices: torch.Tensor, *, width: int) -> torch.Tensor:
+    """Each row's picks in their order, then its -1 padding, cut to ``width`` columns.
+
+    No row may hold more than ``width`` picks: the columns cut are all padding.
+    """
+    order = (top_indices < 0).to(torch.int8).argsort(dim=1, stable=True)
+    return top_indices.gather(1, order[:, :width])
+
+
 class Replay:
     def __init__(self, stream_idx: int | None = None, supports_zigzag_cp: bool = False):
         self.stream_idx = stream_idx
@@ -103,6 +112,10 @@ class BaseReplayManager:
     # returns them: their probs are softmaxed or summed in that order, whose last ulp it sets,
     # so the rollout's row order (sorted ids under SGLang's zstd encoding) must not reach it.
     replay_in_score_order = False
+    # True when the engine always sends full top-k rows but a stream with fewer keys asks for all of
+    # its keys (DeepSeek-V4 asks for min(index_topk, n_kv)). A row cannot pick more keys than there
+    # are, so its surplus columns are -1 padding and are dropped.
+    replay_rows_may_be_wider = False
 
     def __init__(self):
         self.replays: list[Replay] = []
@@ -198,8 +211,12 @@ class BaseReplayManager:
         for replay in self.replays:
             replay.clear_forward()
 
-    def get_replay_indices(self, n_tokens, topk):
-        """Consume one forward's indices, independently of how its scores are chunked."""
+    def get_replay_indices(self, n_tokens, topk, *, num_keys: int | None = None):
+        """Consume one forward's indices, independently of how its scores are chunked.
+
+        ``num_keys`` is how many keys the forward picks from. Rows wider than ``topk`` are cut only
+        when it asks for all of them; a smaller ``topk`` would lose picks, so it fails the width check.
+        """
         if not self.enabled:
             return None
         replay = self.get_current()
@@ -213,6 +230,8 @@ class BaseReplayManager:
             top_indices = replay.pop_backward()
         else:
             return None
+        if self.replay_rows_may_be_wider and topk == num_keys and top_indices.shape[1] > topk:
+            top_indices = drop_padding_columns(top_indices, width=topk)
         assert (
             top_indices.shape[0] == n_tokens
         ), f"rank {_get_rank()}: replay n_tokens {top_indices.shape[0]} does not match scores n_tokens {n_tokens}"
@@ -241,7 +260,7 @@ class BaseReplayManager:
         manager = self
 
         def new_topk_fn(scores, topk, *args, **kwargs):
-            top_indices = manager.get_replay_indices(scores.shape[0], topk)
+            top_indices = manager.get_replay_indices(scores.shape[0], topk, num_keys=scores.shape[1])
             if top_indices is None:
                 result = old_topk_fn(scores, topk, *args, **kwargs)
                 manager.record_indices(result[1] if return_probs else result)
@@ -357,6 +376,7 @@ class IndexerReplayManager(BaseReplayManager):
     replay_check_max_mismatch_fraction = 1e-2
     replay_check_min_overlap_ratio = 0.8
     replay_indices_are_token_positions = True
+    replay_rows_may_be_wider = True
 
 
 routing_replay_manager = RoutingReplayManager()
