@@ -90,8 +90,8 @@ def test_the_padding_fill_traces_without_a_graph_break():
 def test_indexer_replay_drops_the_padding_columns_a_short_stream_does_not_ask_for():
     # DeepSeek-V4 asks a stream of fewer compressed keys than index_topk for that many picks,
     # while SGLang always sends index_topk columns: wherever a row's -1 padding sits, its picks stay.
-    scores = torch.arange(3, dtype=torch.float32).repeat(3, 1)
-    replayed = torch.tensor([[2, -1, 0, -1], [-1, 1, -1, -1], [-1, -1, -1, -1]], dtype=torch.int32)
+    scores = torch.arange(2, dtype=torch.float32).repeat(3, 1)
+    replayed = torch.tensor([[1, -1, 0, -1], [-1, 1, -1, -1], [-1, -1, -1, -1]], dtype=torch.int32)
     manager = IndexerReplayManager()
     manager.enabled = True
     manager.stage = "replay_forward"
@@ -100,7 +100,18 @@ def test_indexer_replay_drops_the_padding_columns_a_short_stream_does_not_ask_fo
     top_indices = manager.get_topk_fn(_topk, return_probs=False)(scores, 2)
 
     # the all-padding row is filled as before
-    torch.testing.assert_close(top_indices, torch.tensor([[2, 0], [1, -1], [0, 1]], dtype=torch.int32))
+    torch.testing.assert_close(top_indices, torch.tensor([[1, 0], [1, -1], [0, 1]], dtype=torch.int32))
+
+
+def test_indexer_replay_refuses_a_topk_that_would_cut_picks():
+    # A trainer whose index_topk is below SGLang's asks for 2 of 8 keys: cutting the row would drop picks 5 and 7.
+    manager = IndexerReplayManager()
+    manager.enabled = True
+    manager.stage = "replay_forward"
+    manager.set_current(_FakeReplay(torch.tensor([[0, 3, 5, 7]], dtype=torch.int32)))
+
+    with pytest.raises(AssertionError, match="replay topk does not match"):
+        manager.get_topk_fn(_topk, return_probs=False)(torch.zeros(1, 8), 2)
 
 
 def test_routing_replay_refuses_rows_wider_than_its_topk():
