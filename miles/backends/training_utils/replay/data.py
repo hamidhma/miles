@@ -8,6 +8,7 @@ import torch.distributed as dist
 
 from miles.backends.training_utils.data.context_parallel import CPLayout, take_ranges
 from miles.backends.training_utils.parallel import get_parallel_state
+from miles.utils.indexer_topk import IndexerRiceRows, is_rice_column
 from miles.utils.output_store.plan import ForwardSegments, RowRead, StorePlanError, is_segments_column
 from miles.utils.replay_base import BaseReplayManager
 
@@ -78,7 +79,8 @@ def attach_replay_data(
     """Load rollout replay tensors into `manager`'s replay queues, one micro batch per `fill(index)`.
 
     `rollout_data[manager.data_key]` contains one tensor per sample with shape
-    `[num_tokens - 1, num_streams, topk]`, or, from the output store, each sample's
+    `[num_tokens - 1, num_streams, topk]`, or each sample's rice-coded `IndexerRiceRows`, of
+    which this rank decodes its rows per micro batch, or, from the output store, each sample's
     `ForwardSegments`, whose rows this rank reads per micro batch from `output_store`.
     Micro batch `index` holds the samples the log-prob and train forwards see as their
     `index`-th micro batch; their rows are padded/sliced to match the local CP/SP token
@@ -101,6 +103,7 @@ def attach_replay_data(
     order = data_iterator[0].microbatch_indices(sum(num_microbatches))
     column = rollout_data[data_key]
     from_store = is_segments_column(column)
+    from_rice = is_rice_column(column)
     if from_store:
         if output_store is None:
             raise StorePlanError(f"{data_key} is in the output store, but this trainer has no output store client")
@@ -154,6 +157,10 @@ def attach_replay_data(
         local_ranges = layout.local_ranges([t.size(0) for t in tokens])
         if from_store:
             rows = _read_local_rows(manager.read_slot, samples, local_ranges, blocks=blocks)
+        elif from_rice:
+            rows = [
+                _decode_local_rows(s, ranges, blocks=blocks) for s, ranges in zip(samples, local_ranges, strict=True)
+            ]
         else:
             # zstd rollout rows are uint8/int16; the -1 padding and torch.gather need at least int32
             samples = [s.to(torch.promote_types(s.dtype, torch.int32)) for s in samples]
@@ -210,6 +217,27 @@ def attach_replay_data(
             del rollout_data[data_key]
 
     manager.attach(fill, len(order), finish)
+
+
+def _decode_local_rows(
+    rows: IndexerRiceRows, ranges: Sequence[tuple[int, int]], *, blocks: Sequence[tuple[int, int]]
+) -> list[torch.Tensor]:
+    """A rice sample's rows at its local positions, one int32 tensor per block, decoding only those.
+
+    Positions past its last row are -1, as `take_ranges` pads inline rows. Each row's ids come back
+    ascending, the rows' set, which is all indexer replay needs; the inline rows keep the engine's order.
+    """
+    num_rows, _, topk = rows.shape
+    by_block = []
+    for start, end in blocks:
+        pieces = []
+        for t0, t1 in ranges:
+            stop = min(t1, num_rows)
+            pieces.append(rows.decode(layers=(start, end), tokens=(min(t0, stop), stop)))
+            if t1 > max(t0, stop):
+                pieces.append(np.full((t1 - max(t0, stop), end - start, topk), -1, dtype=np.int32))
+        by_block.append(torch.from_numpy(np.concatenate(pieces)))
+    return by_block
 
 
 def _read_local_rows(

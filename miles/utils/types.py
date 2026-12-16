@@ -5,6 +5,7 @@ from typing import Any
 import numpy
 import torch
 
+from miles.utils.indexer_topk import IndexerTopkRows
 from miles.utils.output_store.plan import StorePlan
 from miles.utils.sampling_mask import RolloutSamplingMask
 
@@ -191,9 +192,9 @@ class Sample:
     # Routed experts from rollout engine. shape: (num_tokens-1, num_layers, moe_router_topk),
     # dtype: one of miles.utils.routed_experts.ROUTED_EXPERTS_DTYPES
     rollout_routed_experts: numpy.ndarray | None = None
-    rollout_indexer_topk: numpy.ndarray | None = (
-        None  # Indexer topk from rollout engine. shape: (num_tokens-1, num_indexer_layers, index_topk), dtype=int32
-    )
+    # Indexer topk from rollout engine. shape: (num_tokens-1, num_indexer_layers, index_topk), dtype=int32;
+    # a rice payload stays coded (miles.utils.indexer_topk.IndexerRiceRows) until the trainer decodes it.
+    rollout_indexer_topk: IndexerTopkRows | None = None
     rollout_store_plan: StorePlan | None = None  # Output store: where the replay arrays live in stored objects
     remove_sample: bool = False
     teacher_log_probs: list[float] | None = None  # Log probabilities from teacher model for OPD

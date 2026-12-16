@@ -16,6 +16,7 @@ from sglang.srt.function_call.function_call_parser import FunctionCallParser
 
 from miles.rollout.generate_utils.rollout_topk_logprobs import pad_rollout_topk_logprobs
 from miles.rollout.generate_utils.sampling_mask import append_forced_sampling_tokens
+from miles.utils.indexer_topk import pad_indexer_topk
 from miles.utils.types import Sample
 
 _DUMMY_USER = {"role": "user", "content": "dummy"}
@@ -69,13 +70,13 @@ def append_observation_tokens(sample: Sample, token_ids: list[int], *, tokenizer
     if sample.rollout_store_plan is not None:
         sample.rollout_store_plan = sample.rollout_store_plan.insert_tokens(len(token_ids))
     pad_rollout_topk_logprobs(sample, len(token_ids))
-    for field in ("rollout_routed_experts", "rollout_indexer_topk"):
-        # No forward ran the inserted tokens: -1 rows, which the next turn's forward replaces.
-        rows = getattr(sample, field)  # config-access-exempt: sample field name is selected from the replay fields
-        if rows is not None:
-            # signed, so -1 fits rows kept in zstd's narrow uint8 dtype
-            padding = np.full((len(token_ids), *rows.shape[1:]), -1, dtype=np.result_type(rows.dtype, np.int8))
-            setattr(sample, field, np.concatenate((rows, padding)))
+    # No forward ran the inserted tokens: -1 rows, which the next turn's forward replaces.
+    if (rows := sample.rollout_routed_experts) is not None:
+        # signed, so -1 fits rows kept in zstd's narrow uint8 dtype
+        padding = np.full((len(token_ids), *rows.shape[1:]), -1, dtype=np.result_type(rows.dtype, np.int8))
+        sample.rollout_routed_experts = np.concatenate((rows, padding))
+    if sample.rollout_indexer_topk is not None:
+        sample.rollout_indexer_topk = pad_indexer_topk(sample.rollout_indexer_topk, len(token_ids))
     sample.response += tokenizer.decode(token_ids)
     sample.response_length += len(token_ids)
     sample.tokens += token_ids

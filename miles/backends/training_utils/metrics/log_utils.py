@@ -13,6 +13,7 @@ from miles.backends.training_utils.data.rollout import DataIterator
 from miles.backends.training_utils.metrics import perf
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.ft_utils.process_group_utils import MultiPGUtil
+from miles.utils.indexer_topk import RICE_COLUMN
 from miles.utils.metric_utils import compute_rollout_step, namespace_metrics, strip_metrics_namespace
 from miles.utils.tracking_utils import tracking
 from miles.utils.tracking_utils.structured_log import log_structured
@@ -213,6 +214,7 @@ def log_rollout_data(rollout_id: int, args: Namespace, rollout_data: RolloutBatc
                 "rollout_mask_sums",
                 "rollout_routed_experts",
                 "rollout_indexer_topk",
+                RICE_COLUMN,
                 "rollout_sampling_mask_ids",
                 "rollout_sampling_mask_offsets",
                 "rollout_topk_lengths",

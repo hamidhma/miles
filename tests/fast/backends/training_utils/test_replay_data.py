@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from sglang.srt.state_capturer import indexer_rice
 from tests.fast.utils.output_store.test_plan import Ref, Spec, stored_parts
 
 from miles.backends.training_utils import parallel
@@ -19,6 +20,7 @@ from miles.backends.training_utils.replay.data import (
     stream_blocks,
     validate_zigzag_cp_replays,
 )
+from miles.utils.indexer_topk import IndexerRiceRows
 from miles.utils.output_store.plan import IndexerTopkSegments, RoutedExpertsSegments, Seg, StorePlanError
 from miles.utils.replay_base import BaseReplayManager
 
@@ -892,3 +894,77 @@ def test_validate_zigzag_cp_replays_checks_registration_and_aggregates_pp(monkey
     _with_peer([0, 0])
     with pytest.raises(AssertionError, match="zigzag CP"):
         validate_zigzag_cp_replays(_manager([], indexer=True))
+
+
+def _indexer_rows(length: int, *, num_streams: int, topk: int, seed: int) -> np.ndarray:
+    """A sample's indexer rows by the DSv4 count rule (token p picks among (p + 1) // 4 blocks),
+    each row's ids shuffled, as an engine may return them."""
+    rng = np.random.default_rng(seed)
+    rows = np.full((length - 1, num_streams, topk), -1, dtype=np.int32)
+    for p in range(length - 1):
+        num_blocks = (p + 1) // 4
+        for stream in range(num_streams):
+            picks = rng.choice(num_blocks, min(topk, num_blocks), replace=False)
+            rows[p, stream, : len(picks)] = picks
+    return rows
+
+
+def _as_sets(entry: torch.Tensor) -> torch.Tensor:
+    return torch.sort(entry, dim=-1).values
+
+
+@pytest.mark.parametrize("blocks", [None, [(1, 3)], [(0, 1), (3, 4)]], ids=["all", "pp-stage", "vpp-stage"])
+@pytest.mark.parametrize("qkv_format,cp_size,allgather_cp", [("thd", 1, False), ("thd", 2, False), ("bshd", 2, True)])
+def test_rice_rows_fill_the_inline_entries_as_sets(monkeypatch, blocks, qkv_format, cp_size, allgather_cp):
+    """Rice rows decoded per micro batch record what the inline rows record, as each row's set of ids,
+    and a rank decodes only the streams of its blocks."""
+    lengths, max_seq_len, num_streams, topk = (13, 6, 21, 9), 24, 4, 3
+    args = SimpleNamespace(
+        qkv_format=qkv_format,
+        allgather_cp=allgather_cp,
+        train_backend="megatron",
+        backend=SimpleNamespace(sequence_parallel=False),
+        data_pad_size_multiplier=2,
+        save_debug_train_data="/tmp/{rollout_id}_{rank}.pt",
+    )
+    streams = range(num_streams) if blocks is None else [s for start, end in blocks for s in range(start, end)]
+    inline_rows = [_indexer_rows(n, num_streams=num_streams, topk=topk, seed=i) for i, n in enumerate(lengths)]
+    decoded_layers = []
+    decode = IndexerRiceRows.decode
+
+    def recording_decode(self, *, layers=None, tokens=None):
+        decoded_layers.append(layers)
+        return decode(self, layers=layers, tokens=tokens)
+
+    monkeypatch.setattr(IndexerRiceRows, "decode", recording_decode)
+
+    def attach(column, state):
+        monkeypatch.setattr(parallel, "_parallel_state", state)
+        rollout_data = {
+            "routes": column,
+            "tokens": [torch.arange(n) for n in lengths],
+            "max_seq_lens": [max_seq_len] * len(lengths),
+        }
+        replays = [_Replay(stream_idx=stream) for stream in streams]
+        _attach(
+            _manager(replays, indexer=True, kept_in_train_dump=True),
+            args=args,
+            data_iterator=[DataIterator(rollout_data, micro_batch_size=2)],
+            num_microbatches=[(len(lengths) + 1) // 2],
+            rollout_data=rollout_data,
+            blocks=blocks,
+        )
+        return [replay.recorded for replay in replays], rollout_data["routes"]
+
+    for cp_rank in range(cp_size):
+        state = SimpleNamespace(cp=SimpleNamespace(size=cp_size, rank=cp_rank), tp=SimpleNamespace(size=1, rank=0))
+        inline, inline_dump = attach([torch.from_numpy(r) for r in inline_rows], state)
+        rice_column = [IndexerRiceRows(indexer_rice.encode(r, 0, ratio=4)) for r in inline_rows]
+        rice, rice_dump = attach(rice_column, state)
+        for inline_entries, rice_entries in zip(inline, rice, strict=True):
+            assert len(inline_entries) == len(rice_entries) == 2
+            for a, b in zip(inline_entries, rice_entries, strict=True):
+                assert a.dtype == b.dtype == torch.int32 and torch.equal(_as_sets(a), _as_sets(b))
+        for a, b in zip(inline_dump, rice_dump, strict=True):
+            assert torch.equal(_as_sets(a), _as_sets(b))
+    assert set(decoded_layers) == set(blocks or [(0, num_streams)])

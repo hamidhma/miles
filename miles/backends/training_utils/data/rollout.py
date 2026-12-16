@@ -27,6 +27,7 @@ from miles.utils.audit_utils.witness.allocator import WitnessInfo
 from miles.utils.data import get_minimum_num_micro_batch_size, padded_token_count, process_rollout_data
 from miles.utils.dp_schedule import TrainParallelConfig
 from miles.utils.ft_utils.process_group_utils import GeneralPGUtil
+from miles.utils.indexer_topk import RICE_COLUMN, IndexerRiceRows
 from miles.utils.object_store import ObjectStoreGetResult
 from miles.utils.output_store.plan import is_segments_column
 from miles.utils.ray_utils import Box
@@ -178,6 +179,9 @@ def prepare_rollout_data(
     for key in ("rollout_routed_experts", "rollout_indexer_topk"):
         if key in rollout_data and not is_segments_column(rollout_data[key]):
             rollout_data[key] = [torch.from_numpy(r) for r in rollout_data[key]]
+    # Rice rows stay coded: replay decodes only the tokens and streams each rank consumes.
+    if (blobs := rollout_data.pop(RICE_COLUMN, None)) is not None:
+        rollout_data["rollout_indexer_topk"] = [IndexerRiceRows(blob) for blob in blobs]
     return rollout_data
 
 

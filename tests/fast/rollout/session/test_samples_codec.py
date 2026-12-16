@@ -9,6 +9,7 @@ import json
 import numpy as np
 import pytest
 import safetensors.numpy
+from sglang.srt.state_capturer import indexer_rice
 from tests.fast.utils.output_store.test_plan import fake_store_refs, ref, response
 
 from miles.rollout.session.samples.codec import (
@@ -18,6 +19,7 @@ from miles.rollout.session.samples.codec import (
     decode_samples_and_merge_input_sample,
     encode_samples,
 )
+from miles.utils.indexer_topk import IndexerRiceRows
 from miles.utils.sampling_mask import RolloutSamplingMask
 from miles.utils.types import Sample, WeightVersionSpan, WeightVersionsPerCall
 
@@ -199,6 +201,20 @@ class TestSamplesWireCodec:
         assert out.rollout_routed_experts.dtype == np.int32 and out.rollout_routed_experts.shape == (4, 3, 2)
         assert np.array_equal(out.rollout_routed_experts, routed)
         assert out.rollout_indexer_topk.dtype == np.int32 and np.array_equal(out.rollout_indexer_topk, indexer)
+
+    def test_rice_indexer_rows_cross_the_wire_coded(self):
+        """Rice rows travel as their blob under their own key; int32 rows keep the existing key and bytes."""
+        rows = np.full((4, 3, 2), -1, dtype=np.int32)
+        rows[3, :, 0] = 0  # token 3 sees one block (DSv4 ratio 4)
+        rice = IndexerRiceRows(indexer_rice.encode(rows, 0, ratio=4))
+        payload = encode_samples([_computed_sample(rollout_indexer_topk=rice)], {}, None)
+
+        tensors = safetensors.numpy.load(payload)
+        assert "rollout_indexer_topk.rice.0" in tensors and "rollout_indexer_topk.0" not in tensors
+        (out,) = decode_samples_and_merge_input_sample(payload, Sample()).samples
+        assert isinstance(out.rollout_indexer_topk, IndexerRiceRows)
+        assert out.rollout_indexer_topk.blob.tobytes() == rice.blob.tobytes()
+        np.testing.assert_array_equal(out.rollout_indexer_topk.decode(), rows)
 
     def test_tensor_fields_view_a_writable_payload_without_copying(self):
         buffer = np.frombuffer(encode_samples([_computed_sample()], {}, None), dtype=np.uint8).copy()
