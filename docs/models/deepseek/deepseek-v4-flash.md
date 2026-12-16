@@ -276,7 +276,7 @@ SGLANG_ARGS=(
 
 The launcher sets the required env vars for you: `SGLANG_SKIP_CHECKPOINT_LOAD_CHECK=1`, `SGLANG_DSV4_FP4_EXPERTS` (`1` for packed MXFP4 rollout experts, otherwise `0`), `SGLANG_HEALTH_CHECK_TIMEOUT=120`, `SGLANG_DG_CACHE_DIR_PER_PROCESS=1`, and `SGLANG_OPT_FP8_WO_A_GEMM=0`, plus `MILES_SGLANG_DUMMY_LOAD=1` for trainer-owned rollout. Because `--train-deterministic` defaults to on, a stock run also gets `--deterministic-mode` plus `NCCL_ALGO=Ring`, `NVTE_ALLOW_NONDETERMINISTIC_ALGO=0` and `CUBLAS_WORKSPACE_CONFIG=:4096:8`; pass `--no-train-deterministic` to drop those four.
 
-On the Megatron side, V4 needs `--qkv-format bshd` with CP-aware data slicing. The DSA indexer additionally supports replay via `--use-rollout-indexer-replay` (off by default).
+On the Megatron side, V4 needs `--qkv-format bshd` with CP-aware data slicing. The DSA indexer additionally supports replay via `--use-rollout-indexer-replay` (off by default). Add `--sglang-indexer-topk-encoding rice` to receive the replayed picks as an `indexer-rice-v2` blob, about 10x smaller than int32 rows on SWE-bench rollouts. Rollout keeps it coded, and the trainer decodes each micro batch's tokens and its stage's layers.
 
 ### 5.4 Optimizer
 

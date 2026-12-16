@@ -15,6 +15,7 @@ import numpy as np
 import safetensors.numpy
 import torch
 
+from miles.utils.indexer_topk import IndexerRiceRows
 from miles.utils.output_store.plan import StorePlan
 from miles.utils.routed_experts import ROUTED_EXPERTS_DTYPES
 from miles.utils.sampling_mask import RolloutSamplingMask
@@ -25,7 +26,7 @@ from miles.utils.types import Sample, WeightVersionsPerCall
 class ValueSpec:
     """Wire contract of one computed field."""
 
-    codec: str  # "tensor" | "tensor_list" | "sampling_mask" | "json"
+    codec: str  # "tensor" | "tensor_list" | "sampling_mask" | "indexer_topk" | "json"
     # tensor codecs: pinned on both sides (a tuple admits any of them); a mismatch raises instead of converting
     dtype: np.dtype | tuple[np.dtype, ...] | None = None
     strict: bool = False  # encode never converts, only validates
@@ -44,7 +45,8 @@ SAMPLES_VALUE_SPEC: dict[str, ValueSpec] = {
     "rollout_topk_log_probs": ValueSpec("tensor", np.dtype(np.float32), strict=True),
     "rollout_sampling_mask": ValueSpec("sampling_mask"),
     "rollout_routed_experts": ValueSpec("tensor", ROUTED_EXPERTS_DTYPES, strict=True),
-    "rollout_indexer_topk": ValueSpec("tensor", np.dtype(np.int32), strict=True),
+    # int32 rows as a tensor; rice rows as their uint8 blob under "<field>.rice.<i>"
+    "rollout_indexer_topk": ValueSpec("indexer_topk", np.dtype(np.int32), strict=True),
     "rollout_store_plan": ValueSpec("json"),
     "status": ValueSpec("json"),
     "weight_versions": ValueSpec("json"),
@@ -68,7 +70,8 @@ COMPUTED_FIELDS = tuple(field for field in SAMPLES_VALUE_SPEC if field not in RO
 COMPUTED_FIELDS_V2 = tuple(field for field in SAMPLES_VALUE_SPEC_V2 if field not in ROLLOUT_SAMPLING_MASK_FIELDS)
 
 assert all(
-    spec.codec in ("tensor", "tensor_list", "sampling_mask", "json") for spec in SAMPLES_VALUE_SPEC_V2.values()
+    spec.codec in ("tensor", "tensor_list", "sampling_mask", "indexer_topk", "json")
+    for spec in SAMPLES_VALUE_SPEC_V2.values()
 ), "unknown codec in SAMPLES_VALUE_SPEC"
 
 _TENSOR_FIELDS = frozenset(field for field, spec in SAMPLES_VALUE_SPEC_V2.items() if spec.codec != "json")
@@ -196,6 +199,9 @@ def encode_samples(
                 tensors[f"{field}.ids.{sample_index}"] = np.ascontiguousarray(ids.numpy())
                 tensors[f"{field}.offsets.{sample_index}"] = np.ascontiguousarray(offsets.numpy())
                 continue
+            if isinstance(value, IndexerRiceRows):
+                tensors[f"{field}.rice.{sample_index}"] = np.ascontiguousarray(value.blob)
+                continue
             if spec.strict:
                 arr = np.asarray(value)
                 _check_dtype(field, spec, arr.dtype)
@@ -292,6 +298,10 @@ def decode_samples_and_merge_input_sample(
                     field,
                     RolloutSamplingMask(ids=torch.from_numpy(ids), offsets=torch.from_numpy(offsets)),
                 )
+                continue
+            rice_key = f"{field}.rice.{sample_index}"
+            if spec.codec == "indexer_topk" and rice_key in tensors:
+                setattr(sample, field, IndexerRiceRows(tensors.pop(rice_key)))
                 continue
             arr = tensors.pop(f"{field}.{sample_index}")  # KeyError propagates: a promised tensor must exist
             _check_dtype(field, spec, arr.dtype)

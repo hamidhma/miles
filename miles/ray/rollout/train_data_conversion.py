@@ -14,6 +14,7 @@ from miles.rollout.reward_shaping import (
 from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRecorder
 from miles.utils.dp_schedule import TrainParallelConfig, build_dp_schedule, rows_left_out
+from miles.utils.indexer_topk import RICE_COLUMN, to_train_columns
 from miles.utils.lora.utils import is_multi_lora_enabled
 from miles.utils.media_refs import has_media
 from miles.utils.object_store import ValueSpec
@@ -40,6 +41,8 @@ ROLLOUT_DATA_TENSOR_DTYPES = {
     "opd_reverse_kl": "float32",
     "rollout_routed_experts": "int32",
     "rollout_indexer_topk": "int32",
+    # One rice blob per rice sample (miles.utils.indexer_topk); the trainer decodes it.
+    RICE_COLUMN: "uint8",
 }
 
 ROLLOUT_DATA_VALUE_SPEC: dict[str, ValueSpec] = {
@@ -205,7 +208,7 @@ def convert_samples_to_train_data(
         )
 
     if samples[0].rollout_indexer_topk is not None:
-        train_data["rollout_indexer_topk"] = [sample.rollout_indexer_topk for sample in samples]
+        train_data.update(to_train_columns([sample.rollout_indexer_topk for sample in samples]))
     elif args.use_rollout_indexer_replay and not has_store_plan:
         raise ValueError(
             "--use-rollout-indexer-replay is set but the rollout samples carry no "
@@ -632,6 +635,7 @@ def _package_shards(args, data: dict[str, Any], partitions) -> list[dict[str, An
             "rollout_sampling_mask_offsets",
             "rollout_routed_experts",
             "rollout_indexer_topk",
+            RICE_COLUMN,
             "rollout_store_plan",
             "prompt",
             "teacher_log_probs",
