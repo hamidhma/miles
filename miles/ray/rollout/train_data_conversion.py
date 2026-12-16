@@ -1,7 +1,6 @@
 import logging
 from typing import Any
 
-import numpy as np
 import torch
 
 from miles import platforms
@@ -15,7 +14,7 @@ from miles.rollout.reward_shaping import (
 from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.audit_utils.sample_ownership.recorder import SampleOwnershipRecorder
 from miles.utils.dp_schedule import TrainParallelConfig, build_dp_schedule, rows_left_out
-from miles.utils.indexer_topk import RICE_COLUMN, IndexerRiceRows, decode_to_int32
+from miles.utils.indexer_topk import RICE_COLUMN, to_train_columns
 from miles.utils.lora.utils import is_multi_lora_enabled
 from miles.utils.media_refs import has_media
 from miles.utils.object_store import ValueSpec
@@ -42,7 +41,7 @@ ROLLOUT_DATA_TENSOR_DTYPES = {
     "opd_reverse_kl": "float32",
     "rollout_routed_experts": "int32",
     "rollout_indexer_topk": "int32",
-    # One rice blob per sample (miles.utils.indexer_topk); the trainer decodes it.
+    # One rice blob per rice sample (miles.utils.indexer_topk); the trainer decodes it.
     RICE_COLUMN: "uint8",
 }
 
@@ -78,14 +77,6 @@ ROLLOUT_DATA_VALUE_SPEC: dict[str, ValueSpec] = {
     "trained_seq_lens": ValueSpec(codec="auto"),
     "num_local_rows_per_step": ValueSpec(codec="auto"),
 }
-
-
-def _indexer_topk_columns(samples: list[Sample]) -> dict[str, list[np.ndarray]]:
-    rows = [sample.rollout_indexer_topk for sample in samples]
-    if all(isinstance(r, IndexerRiceRows) for r in rows):
-        return {RICE_COLUMN: [r.blob for r in rows]}
-    # SGLang sends a request raw when rice refuses its rows, so a batch can mix both; it then travels as int32.
-    return {"rollout_indexer_topk": [decode_to_int32(r) for r in rows]}
 
 
 def convert_samples_to_train_data(
@@ -217,7 +208,7 @@ def convert_samples_to_train_data(
         )
 
     if samples[0].rollout_indexer_topk is not None:
-        train_data.update(_indexer_topk_columns(samples))
+        train_data.update(to_train_columns([sample.rollout_indexer_topk for sample in samples]))
     elif args.use_rollout_indexer_replay and not has_store_plan:
         raise ValueError(
             "--use-rollout-indexer-replay is set but the rollout samples carry no "

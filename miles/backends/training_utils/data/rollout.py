@@ -27,7 +27,7 @@ from miles.utils.audit_utils.witness.allocator import WitnessInfo
 from miles.utils.data import get_minimum_num_micro_batch_size, padded_token_count, process_rollout_data
 from miles.utils.dp_schedule import TrainParallelConfig
 from miles.utils.ft_utils.process_group_utils import GeneralPGUtil
-from miles.utils.indexer_topk import RICE_COLUMN, IndexerRiceRows
+from miles.utils.indexer_topk import INT32_COLUMN, RICE_COLUMN, IndexerRiceRows, from_train_columns
 from miles.utils.object_store import ObjectStoreGetResult
 from miles.utils.output_store.plan import is_segments_column
 from miles.utils.ray_utils import Box
@@ -175,13 +175,15 @@ def prepare_rollout_data(
                     )
                 )
             ]
-    # An output store column holds segments, whose rows replay reads per micro batch.
+    if (blobs := rollout_data.pop(RICE_COLUMN, None)) is not None:
+        rollout_data[INT32_COLUMN] = from_train_columns(blobs=blobs, int32_rows=rollout_data.get(INT32_COLUMN))
+    # An output store column holds segments, whose rows replay reads per micro batch. Rice rows stay
+    # coded: replay decodes only the tokens and streams each rank consumes.
     for key in ("rollout_routed_experts", "rollout_indexer_topk"):
         if key in rollout_data and not is_segments_column(rollout_data[key]):
-            rollout_data[key] = [torch.from_numpy(r) for r in rollout_data[key]]
-    # Rice rows stay coded: replay decodes only the tokens and streams each rank consumes.
-    if (blobs := rollout_data.pop(RICE_COLUMN, None)) is not None:
-        rollout_data["rollout_indexer_topk"] = [IndexerRiceRows(blob) for blob in blobs]
+            rollout_data[key] = [
+                r if isinstance(r, IndexerRiceRows) else torch.from_numpy(r) for r in rollout_data[key]
+            ]
     return rollout_data
 
 

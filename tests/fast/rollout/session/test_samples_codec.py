@@ -9,7 +9,6 @@ import json
 import numpy as np
 import pytest
 import safetensors.numpy
-from sglang.srt.state_capturer import indexer_rice
 from tests.fast.utils.output_store.test_plan import fake_store_refs, ref, response
 
 from miles.rollout.session.samples.codec import (
@@ -204,6 +203,9 @@ class TestSamplesWireCodec:
 
     def test_rice_indexer_rows_cross_the_wire_coded(self):
         """Rice rows travel as their blob under their own key; int32 rows keep the existing key and bytes."""
+        # Local: an SGLang without the rice codec must fail only the rice tests, not this whole file.
+        from sglang.srt.state_capturer import indexer_rice
+
         rows = np.full((4, 3, 2), -1, dtype=np.int32)
         rows[3, :, 0] = 0  # token 3 sees one block (DSv4 ratio 4)
         rice = IndexerRiceRows(indexer_rice.encode(rows, 0, ratio=4))

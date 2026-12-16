@@ -12,8 +12,10 @@ from dataclasses import dataclass
 import numpy as np
 import pybase64
 
-# The train-data column of a batch whose samples are all rice: one uint8 blob per sample.
+# Train data holds rice samples as uint8 blobs here and int32 samples in INT32_COLUMN. A batch that
+# mixes both has both columns, and each sample's entry is empty in the column it does not use.
 RICE_COLUMN = "rollout_indexer_topk_rice"
+INT32_COLUMN = "rollout_indexer_topk"
 
 # base64 of the blob's magic b"IXRC"; a base64 int32 payload starts with token 0's
 # first id, which is 0 or -1.
@@ -60,8 +62,12 @@ class IndexerRiceRows:
         return IndexerRiceRows(_rice().append_padding(self.blob, num_tokens))
 
     def decode(self, *, layers: tuple[int, int] | None = None, tokens: tuple[int, int] | None = None) -> np.ndarray:
-        """int32 rows of the ``[start, end)`` ``layers`` and ``tokens`` ranges (default: all)."""
-        return _rice().decode(self.blob, layers=layers, tokens=tokens)
+        """int32 rows of the ``[start, end)`` ``layers`` and ``tokens`` ranges (default: all).
+
+        On one thread: every trainer rank of a node decodes at once, and the codec's parallel
+        kernels would each take all of the node's cores.
+        """
+        return _rice().decode(self.blob, layers=layers, tokens=tokens, parallel=False)
 
 
 IndexerTopkRows = np.ndarray | IndexerRiceRows
@@ -85,12 +91,30 @@ def pad_indexer_topk(rows: IndexerTopkRows, num_tokens: int) -> IndexerTopkRows:
     return np.concatenate((rows, np.full((num_tokens, *rows.shape[1:]), -1, dtype=rows.dtype)))
 
 
-def is_rice_column(column: list) -> bool:
-    return bool(column) and isinstance(column[0], IndexerRiceRows)
+def to_train_columns(samples: list[IndexerTopkRows]) -> dict[str, list[np.ndarray]]:
+    """The samples' train-data columns: each sample keeps the format its response came in.
+
+    SGLang sends a request as int32 when rice refuses its rows. Decoding the batch's other samples to
+    match would cost every sample's raw size, about 10x its blob.
+    """
+    is_rice = [isinstance(rows, IndexerRiceRows) for rows in samples]
+    columns = {}
+    if any(is_rice):
+        no_blob = np.empty(0, dtype=np.uint8)
+        columns[RICE_COLUMN] = [rows.blob if rice else no_blob for rows, rice in zip(samples, is_rice, strict=True)]
+    if not all(is_rice):
+        columns[INT32_COLUMN] = [
+            np.empty((0, *rows.shape[1:]), dtype=np.int32) if rice else rows
+            for rows, rice in zip(samples, is_rice, strict=True)
+        ]
+    return columns
 
 
-def decode_to_int32(rows: IndexerTopkRows) -> np.ndarray:
-    return rows.decode() if isinstance(rows, IndexerRiceRows) else rows
+def from_train_columns(*, blobs: list[np.ndarray], int32_rows: list[np.ndarray] | None) -> list[IndexerTopkRows]:
+    """The samples ``to_train_columns`` wrote, from its rice column and its int32 column if there is one."""
+    if int32_rows is None:
+        return [IndexerRiceRows(blob) for blob in blobs]
+    return [IndexerRiceRows(blob) if len(blob) else rows for blob, rows in zip(blobs, int32_rows, strict=True)]
 
 
 def _decode_int32(payload: str, num_tokens: int, num_layers: int) -> np.ndarray:

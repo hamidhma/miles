@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from sglang.srt.state_capturer import indexer_rice
 from tests.fast.utils.output_store.test_plan import Ref, Spec, stored_parts
 
 from miles.backends.training_utils import parallel
@@ -917,7 +916,10 @@ def _as_sets(entry: torch.Tensor) -> torch.Tensor:
 @pytest.mark.parametrize("qkv_format,cp_size,allgather_cp", [("thd", 1, False), ("thd", 2, False), ("bshd", 2, True)])
 def test_rice_rows_fill_the_inline_entries_as_sets(monkeypatch, blocks, qkv_format, cp_size, allgather_cp):
     """Rice rows decoded per micro batch record what the inline rows record, as each row's set of ids,
-    and a rank decodes only the streams of its blocks."""
+    and a rank decodes only the streams of its blocks; a micro batch may mix rice and inline samples."""
+    # Local: an SGLang without the rice codec must fail only the rice tests, not this whole file.
+    from sglang.srt.state_capturer import indexer_rice
+
     lengths, max_seq_len, num_streams, topk = (13, 6, 21, 9), 24, 4, 3
     args = SimpleNamespace(
         qkv_format=qkv_format,
@@ -960,11 +962,13 @@ def test_rice_rows_fill_the_inline_entries_as_sets(monkeypatch, blocks, qkv_form
         state = SimpleNamespace(cp=SimpleNamespace(size=cp_size, rank=cp_rank), tp=SimpleNamespace(size=1, rank=0))
         inline, inline_dump = attach([torch.from_numpy(r) for r in inline_rows], state)
         rice_column = [IndexerRiceRows(indexer_rice.encode(r, 0, ratio=4)) for r in inline_rows]
-        rice, rice_dump = attach(rice_column, state)
-        for inline_entries, rice_entries in zip(inline, rice, strict=True):
-            assert len(inline_entries) == len(rice_entries) == 2
-            for a, b in zip(inline_entries, rice_entries, strict=True):
-                assert a.dtype == b.dtype == torch.int32 and torch.equal(_as_sets(a), _as_sets(b))
-        for a, b in zip(inline_dump, rice_dump, strict=True):
-            assert torch.equal(_as_sets(a), _as_sets(b))
+        mixed_column = [rice if i % 2 else torch.from_numpy(inline_rows[i]) for i, rice in enumerate(rice_column)]
+        for column in (rice_column, mixed_column):
+            coded, coded_dump = attach(column, state)
+            for inline_entries, coded_entries in zip(inline, coded, strict=True):
+                assert len(inline_entries) == len(coded_entries) == 2
+                for a, b in zip(inline_entries, coded_entries, strict=True):
+                    assert a.dtype == b.dtype == torch.int32 and torch.equal(_as_sets(a), _as_sets(b))
+            for a, b in zip(inline_dump, coded_dump, strict=True):
+                assert torch.equal(_as_sets(a), _as_sets(b))
     assert set(decoded_layers) == set(blocks or [(0, num_streams)])
