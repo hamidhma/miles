@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from sglang.srt.configs.model_config import indexer_slots_at
 from tests.fast.utils.output_store.test_plan import Ref, Spec, stored_parts
 
 from miles.backends.training_utils import parallel
@@ -20,8 +21,8 @@ from miles.backends.training_utils.replay.data import (
     validate_zigzag_cp_replays,
 )
 from miles.utils.output_store.plan import IndexerTopkSegments, RoutedExpertsSegments, Seg, StorePlanError
-from miles.utils.replay_base import BaseReplayManager
-from miles_plugins.models.deepseek_v4.ops.utils import c4_layer_ordinal
+from miles.utils.replay_base import BaseReplayManager, IndexerReplayManager
+from miles_plugins.models.deepseek_v4.ops import utils as dsv4_utils
 
 
 class _Replay:
@@ -90,17 +91,24 @@ def test_register_replay_list_sequential_rejects_out_of_range_stream_idx():
         register_replay_list_sequential(replays, [replay_data], blocks=[(0, 4)])
 
 
-def test_dsv4_c4_layers_read_the_slots_sglang_writes_them_to():
-    # DeepSeek-V4-Flash: 43 layers + MTP; SGLang captures one slot per C4 layer, in layer order.
+def test_dsv4_c4_layers_read_the_slots_sglang_writes_them_to(monkeypatch):
+    # DeepSeek-V4-Flash: 43 layers + MTP
     ratios = [0, 0] + [4, 128] * 20 + [4, 0]
     c4_layers = [layer for layer, ratio in enumerate(ratios) if ratio == 4]
+    sglang_config = SimpleNamespace(architectures=["DeepseekV4ForCausalLM"], compress_ratios=ratios)
+    slots = indexer_slots_at(sglang_config, c4_layers)
     replay_data = torch.arange(len(c4_layers)).view(1, -1, 1).expand(3, -1, 2)
-    replays = [_Replay(stream_idx=c4_layer_ordinal(ratios, layer)) for layer in c4_layers]
+    manager = IndexerReplayManager()
+    manager.enabled = True
+    monkeypatch.setattr(dsv4_utils, "indexer_replay_manager", manager)
+    for layer in c4_layers:
+        dsv4_utils.register_indexer_replay(torch.nn.Module(), compress_ratios=ratios, layer_id=layer)
+    replays = [_Replay(stream_idx=replay.stream_idx) for replay in manager.replays]
 
     register_replay_list_sequential(replays, [replay_data], blocks=stream_blocks(replays))
 
-    for layer, replay in zip(c4_layers, replays, strict=True):
-        assert (replay.recorded[0] == c4_layers.index(layer)).all(), f"layer {layer} read another layer's slot"
+    for layer, slot, replay in zip(c4_layers, slots, replays, strict=True):
+        assert (replay.recorded[0] == slot).all(), f"layer {layer} read another layer's slot"
 
 
 def test_stream_blocks_are_the_runs_of_the_registered_streams():
