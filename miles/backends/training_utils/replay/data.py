@@ -181,11 +181,13 @@ def attach_replay_data(
             replay_data = torch.cat(replay_data, dim=0)
         else:
             if manager.replay_indices_are_token_positions:
-                # A sample spans cp_size times its local rows in the global packed KV stream.
+                # A sample spans cp_size times its local rows in the global packed stream, and one KV key per
+                # whole group of tokens_per_index of them.
+                (tokens_per_index,) = {r.tokens_per_index for r in manager.replays}
                 offset = 0
                 for i, r in enumerate(replay_data):
                     replay_data[i] = torch.where(r != -1, r + offset, r)
-                    offset += r.shape[0] * layout.cp_size
+                    offset += r.shape[0] * layout.cp_size // tokens_per_index
             replay_data = torch.cat(replay_data, dim=0)
             pad = (pad_size - replay_data.size(0) % pad_size) % pad_size
             if pad != 0:
