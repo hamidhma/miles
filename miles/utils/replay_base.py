@@ -29,10 +29,12 @@ def _worker_device() -> dict:
 
 
 class Replay:
-    def __init__(self, stream_idx: int | None = None, supports_zigzag_cp: bool = False):
+    def __init__(self, stream_idx: int | None = None, supports_zigzag_cp: bool = False, tokens_per_index: int = 1):
         self.stream_idx = stream_idx
         # the owning module reads token-position indices in the global packed stream under zigzag CP
         self.supports_zigzag_cp = supports_zigzag_cp
+        # tokens one index covers: 1 for a token position, the compress ratio for a compressed KV key
+        self.tokens_per_index = tokens_per_index
         self.forward_index = 0
         self.backward_index = 0
         self.top_indices_list: list[torch.Tensor] = []
@@ -125,8 +127,12 @@ class BaseReplayManager:
         # registering memory takes about half of a read: https://github.com/radixark/miles/pull/4573#issuecomment-6593240538
         self.read_slot = None
 
-    def create_replay(self, stream_idx: int | None = None, supports_zigzag_cp: bool = False) -> Replay:
-        replay = Replay(stream_idx=stream_idx, supports_zigzag_cp=supports_zigzag_cp)
+    def create_replay(
+        self, stream_idx: int | None = None, supports_zigzag_cp: bool = False, tokens_per_index: int = 1
+    ) -> Replay:
+        replay = Replay(
+            stream_idx=stream_idx, supports_zigzag_cp=supports_zigzag_cp, tokens_per_index=tokens_per_index
+        )
         self.replays.append(replay)
         return replay
 
@@ -257,11 +263,18 @@ class BaseReplayManager:
         return new_topk_fn
 
     def register_to_module(
-        self, module, attr_name: str, stream_idx: int | None = None, supports_zigzag_cp: bool = False
+        self,
+        module,
+        attr_name: str,
+        stream_idx: int | None = None,
+        supports_zigzag_cp: bool = False,
+        tokens_per_index: int = 1,
     ) -> Replay | None:
         if not self.enabled:
             return None
-        replay = self.create_replay(stream_idx=stream_idx, supports_zigzag_cp=supports_zigzag_cp)
+        replay = self.create_replay(
+            stream_idx=stream_idx, supports_zigzag_cp=supports_zigzag_cp, tokens_per_index=tokens_per_index
+        )
         setattr(module, attr_name, replay)
         manager = self
 

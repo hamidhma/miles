@@ -22,7 +22,7 @@ from miles_plugins.models.deepseek_v4.ops.cp_utils import all_gather_cp, get_fre
 from miles_plugins.models.deepseek_v4.ops.qat import fp8_simulate_qat
 from miles_plugins.models.deepseek_v4.ops.rope import apply_rotary_emb, wrapped_precompute_freqs_cis
 from miles_plugins.models.deepseek_v4.ops.thd_utils import ThdLayout, compress_bounds_at_positions, get_q_positions_thd
-from miles_plugins.models.deepseek_v4.ops.utils import rotate_activation
+from miles_plugins.models.deepseek_v4.ops.utils import register_indexer_replay, rotate_activation
 
 
 class V4Indexer(MegatronModule):
@@ -78,7 +78,7 @@ class V4Indexer(MegatronModule):
         # RL rollout-routing-replay (R3) seam for the sparse-attention indexer topk: lets the miles
         # indexer_replay_manager record (on rollout) / replay (on train forward) the top-k KV picks,
         # mirroring the MoE routing-replay seam. No-op unless the manager is enabled.
-        indexer_replay_manager.register_to_module(self, "indexer_replay", stream_idx=layer_id)
+        register_indexer_replay(self, compress_ratios=config.csa_compress_ratios, layer_id=layer_id)
 
     def forward(
         self,

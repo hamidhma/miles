@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from sglang.srt.configs.model_config import indexer_slots_at
 from tests.fast.utils.output_store.test_plan import Ref, Spec, stored_parts
 
 from miles.backends.training_utils import parallel
@@ -20,13 +21,16 @@ from miles.backends.training_utils.replay.data import (
     validate_zigzag_cp_replays,
 )
 from miles.utils.output_store.plan import IndexerTopkSegments, RoutedExpertsSegments, Seg, StorePlanError
-from miles.utils.replay_base import BaseReplayManager
+from miles.utils.replay_base import BaseReplayManager, IndexerReplayManager
+from miles_plugins.models.deepseek_v4.ops import utils as dsv4_utils
+from miles_plugins.models.deepseek_v4.ops.thd_utils import compress_bounds_at_positions, compressed_cu_seqlens
 
 
 class _Replay:
-    def __init__(self, stream_idx=None, supports_zigzag_cp=False):
+    def __init__(self, stream_idx=None, supports_zigzag_cp=False, tokens_per_index=1):
         self.stream_idx = stream_idx
         self.supports_zigzag_cp = supports_zigzag_cp
+        self.tokens_per_index = tokens_per_index
         self.recorded = []
 
     @property
@@ -87,6 +91,71 @@ def test_register_replay_list_sequential_rejects_out_of_range_stream_idx():
 
     with pytest.raises(AssertionError, match="out of range"):
         register_replay_list_sequential(replays, [replay_data], blocks=[(0, 4)])
+
+
+def test_dsv4_c4_layers_read_the_slots_sglang_writes_them_to(monkeypatch):
+    # DeepSeek-V4-Flash: 43 layers + MTP
+    ratios = [0, 0] + [4, 128] * 20 + [4, 0]
+    c4_layers = [layer for layer, ratio in enumerate(ratios) if ratio == 4]
+    sglang_config = SimpleNamespace(architectures=["DeepseekV4ForCausalLM"], compress_ratios=ratios)
+    slots = indexer_slots_at(sglang_config, c4_layers)
+    replay_data = torch.arange(len(c4_layers)).view(1, -1, 1).expand(3, -1, 2)
+    manager = IndexerReplayManager()
+    manager.enabled = True
+    monkeypatch.setattr(dsv4_utils, "indexer_replay_manager", manager)
+    for layer in c4_layers:
+        dsv4_utils.register_indexer_replay(torch.nn.Module(), compress_ratios=ratios, layer_id=layer)
+    replays = [_Replay(stream_idx=replay.stream_idx) for replay in manager.replays]
+
+    register_replay_list_sequential(replays, [replay_data], blocks=stream_blocks(replays))
+
+    for layer, slot, replay in zip(c4_layers, slots, replays, strict=True):
+        assert (replay.recorded[0] == slot).all(), f"layer {layer} read another layer's slot"
+
+
+@pytest.mark.parametrize("lengths", [(9, 14, 23), (6, 41), (3, 8, 5)])
+def test_dsv4_packed_replay_points_at_each_samples_own_compressed_keys(monkeypatch, lengths):
+    """A packed DeepSeek-V4 sample replays the compressed keys it picked when it ran alone."""
+    ratio = 4
+    state = SimpleNamespace(cp=SimpleNamespace(size=1, rank=0), tp=SimpleNamespace(size=1, rank=0))
+    monkeypatch.setattr(parallel, "_parallel_state", state)
+    manager = IndexerReplayManager()
+    manager.enabled = True
+    manager.register_replay_list_func = register_replay_list_sequential
+    monkeypatch.setattr(dsv4_utils, "indexer_replay_manager", manager)
+    dsv4_utils.register_indexer_replay(torch.nn.Module(), compress_ratios=[ratio], layer_id=0)
+    (registered,) = manager.replays
+    replay = _Replay(stream_idx=registered.stream_idx, tokens_per_index=registered.tokens_per_index)
+    manager.replays = [replay]
+
+    # row p picks every compressed key visible at p, as SGLang numbers them: from 0 in each request
+    topk = max(lengths) // ratio
+    keys = torch.arange(topk)
+    rollout_data = {
+        "rollout_indexer_topk": [
+            torch.stack([torch.where(keys < (p + 1) // ratio, keys, -1) for p in range(n - 1)]).unsqueeze(1)
+            for n in lengths
+        ],
+        "tokens": [torch.arange(n) for n in lengths],
+        "max_seq_lens": None,
+    }
+    _attach(
+        manager,
+        args=_THD_ARGS,
+        data_iterator=[DataIterator(rollout_data, micro_batch_size=len(lengths))],
+        num_microbatches=[1],
+        rollout_data=rollout_data,
+    )
+
+    rows = replay.recorded[0]
+    cu_seqlens = torch.tensor([0, *lengths]).cumsum(0)
+    keys_start, keys_end = compress_bounds_at_positions(
+        cu_seqlens, compressed_cu_seqlens(cu_seqlens, ratio), torch.arange(sum(lengths)), ratio=ratio
+    )
+    final_tokens = set((cu_seqlens[1:] - 1).tolist())  # the final token of a sample has no row
+    for p in range(sum(lengths)):
+        picks = rows[p][rows[p] != -1].tolist()
+        assert picks == ([] if p in final_tokens else list(range(keys_start[p], keys_end[p]))), f"token {p}"
 
 
 def test_stream_blocks_are_the_runs_of_the_registered_streams():
